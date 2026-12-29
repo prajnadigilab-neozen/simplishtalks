@@ -1779,10 +1779,10 @@ const AdminDashboard: React.FC = () => {
                       {currentUser?.role === UserRole.SUPER_ADMIN && (
                         <>
                           <td className="p-6 text-amber-600 font-bold">
-                            ₹{report.topup_revenue?.toLocaleString()}
+                            ₹{(report.topup_revenue || 0).toLocaleString()}
                           </td>
                           <td className="p-6 text-green-600 font-black">
-                            ₹{report.daily_revenue?.toLocaleString()}
+                            ₹{(report.daily_revenue || 0).toLocaleString()}
                           </td>
                         </>
                       )}

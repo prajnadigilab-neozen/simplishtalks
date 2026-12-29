@@ -69,8 +69,25 @@ export const applyMockLocalFulfillmentDBV2 = async (
         p_package_end_date: updates.package_end_date,
         p_agent_credits: updates.agent_credits,
         p_amount: transactionLog.amount,
-        p_coupon_code: couponCode
+        p_coupon_code: couponCode,
+        p_payment_provider: transactionLog.payment_provider
     });
+
+    // Backward-compatibility fallback before the migration adds p_payment_provider
+    if (rpcError && (rpcError.message?.includes('p_payment_provider') || rpcError.code === 'PGRST202')) {
+        const { error: legacyError } = await supabase.rpc('dev_mock_payment_fulfillment_v2', {
+            p_user_id: userId,
+            p_package_type: updates.package_type,
+            p_package_status: updates.package_status,
+            p_package_start_date: updates.package_start_date,
+            p_package_end_date: updates.package_end_date,
+            p_agent_credits: updates.agent_credits,
+            p_amount: transactionLog.amount,
+            p_coupon_code: couponCode
+        });
+        if (legacyError) throw legacyError;
+        return;
+    }
 
     if (rpcError) throw rpcError;
 };

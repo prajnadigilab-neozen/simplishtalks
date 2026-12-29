@@ -312,6 +312,13 @@ const PaymentPage: React.FC = () => {
                     contact: session?.phone || session?.phoneNumber || '',
                     email: session?.email || ''
                 },
+                notes: {
+                    user_id: session!.id,
+                    phone: session?.phone || session?.phoneNumber || '',
+                    purchase_type: 'PACKAGE',
+                    package_type: safePackageKey,
+                    coupon_code: appliedCoupon?.coupon_code || ''
+                },
                 onSuccess: async (paymentId) => {
                     const fulfilled = await simulateBackendFulfillment(`razorpay_live_${paymentId}`);
                     if (fulfilled && mounted.current) {

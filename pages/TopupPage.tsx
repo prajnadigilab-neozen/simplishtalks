@@ -128,6 +128,13 @@ const TopupPage: React.FC = () => {
           contact: session?.phone || session?.phoneNumber || '',
           email: session?.email || ''
         },
+        notes: {
+          user_id: session.id,
+          phone: session?.phone || session?.phoneNumber || '',
+          purchase_type: 'TOPUP',
+          minutes: selected.mins,
+          coupon_code: appliedCoupon?.coupon_code || ''
+        },
         onSuccess: async () => {
           await processTopupFulfillment();
         },

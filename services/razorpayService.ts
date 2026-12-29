@@ -59,6 +59,7 @@ export interface OpenRazorpayOptions {
     contact?: string;
     email?: string;
   };
+  notes?: Record<string, string | number>;
   onSuccess: (paymentId: string, responseData: any) => Promise<void> | void;
   onDismiss?: () => void;
   onError?: (error: any) => void;
@@ -95,6 +96,7 @@ export const openRazorpayCheckout = async (options: OpenRazorpayOptions): Promis
       contact: options.prefill?.contact || '',
       email: options.prefill?.email || ''
     },
+    ...(options.notes ? { notes: options.notes } : {}),
     theme: {
       color: '#2563EB'
     },
