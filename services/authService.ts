@@ -44,24 +44,142 @@ function withTimeout<T>(promise: Promise<T>, ms = 4000): Promise<T> {
   ]);
 }
 
+/**
+ * Normalizes a phone number into a consistent digit-only representation.
+ * Strips whitespace, symbols, and leading Indian country code (+91 / 91) for 12-digit inputs.
+ * Returns empty string if input is null/undefined/blank.
+ */
+export function normalizePhone(raw?: string | null): string {
+  if (!raw) return '';
+  const digits = String(raw).replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2);
+  }
+  if (digits.length === 11 && digits.startsWith('0')) {
+    return digits.slice(1);
+  }
+  return digits;
+}
+
+/**
+ * Safely writes profile fields without wiping existing subscription/wallet/usage history.
+ * Retries gracefully if optional columns (utm_*, last_registered_at, registration_count)
+ * are missing in the database or if a unique phone constraint conflict occurs.
+ */
+async function safePersistProfile(
+  userId: string,
+  payload: Record<string, any>,
+  options: { isReregistration?: boolean } = {}
+): Promise<{ success: boolean; warning?: string }> {
+  const workingPayload: Record<string, any> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (value !== undefined && value !== null && value !== '') {
+      workingPayload[key] = value;
+    }
+  }
+
+  // Track registration metadata if available in schema
+  if (options.isReregistration) {
+    workingPayload.last_registered_at = new Date().toISOString();
+  }
+
+  const maxAttempts = 6;
+  let lastWarning: string | undefined;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const { data: updatedRows, error: updateError } = await supabase
+      .from('profiles')
+      .update(workingPayload)
+      .eq('id', userId)
+      .select('id');
+
+    if (!updateError && updatedRows && updatedRows.length > 0) {
+      return { success: true, warning: lastWarning };
+    }
+
+    // If update affected 0 rows with no error, row does not exist yet — try insert
+    if (!updateError && (!updatedRows || updatedRows.length === 0)) {
+      const insertPayload = { id: userId, ...workingPayload };
+      const { error: insertError } = await supabase
+        .from('profiles')
+        .insert([insertPayload]);
+
+      if (!insertError) {
+        return { success: true, warning: lastWarning };
+      }
+
+      if (insertError.message?.includes('row-level security')) {
+        return { success: true, warning: 'Profile insert blocked by RLS; DB trigger expected to populate profile.' };
+      }
+
+      const missingCol = insertError.message?.match(/column "([^"]+)"(?: of relation "[^"]+")? does not exist/)?.[1]
+        || insertError.message?.match(/Could not find the '([^']+)' column/)?.[1];
+      if (missingCol && missingCol in workingPayload) {
+        delete workingPayload[missingCol];
+        lastWarning = `Skipped missing column "${missingCol}".`;
+        continue;
+      }
+
+      if (insertError.code === '23505' && insertError.message?.toLowerCase().includes('phone') && 'phone' in workingPayload) {
+        console.warn('⚠️ Phone unique constraint conflict while persisting profile:', insertError.message);
+        delete workingPayload.phone;
+        lastWarning = 'Phone number is already associated with another profile record.';
+        continue;
+      }
+
+      console.error('Profile insert failed:', insertError);
+      return { success: false, warning: insertError.message };
+    }
+
+    if (updateError) {
+      if (updateError.message?.includes('row-level security')) {
+        return { success: true, warning: 'Profile update blocked by RLS; DB trigger expected to populate profile.' };
+      }
+
+      const missingCol = updateError.message?.match(/column "([^"]+)"(?: of relation "[^"]+")? does not exist/)?.[1]
+        || updateError.message?.match(/Could not find the '([^']+)' column/)?.[1];
+      if (missingCol && missingCol in workingPayload) {
+        delete workingPayload[missingCol];
+        lastWarning = `Skipped missing column "${missingCol}".`;
+        continue;
+      }
+
+      if (updateError.code === '23505' && updateError.message?.toLowerCase().includes('phone') && 'phone' in workingPayload) {
+        console.warn('⚠️ Phone unique constraint conflict while updating profile:', updateError.message);
+        delete workingPayload.phone;
+        lastWarning = 'Phone number is already associated with another profile record.';
+        continue;
+      }
+
+      console.error('Profile update failed:', updateError);
+      return { success: false, warning: updateError.message };
+    }
+  }
+
+  return { success: false, warning: lastWarning || 'Exceeded retry attempts while persisting profile.' };
+}
+
 export async function registerUser(data: RegisterData): Promise<{ success: boolean; error?: string }> {
   try {
     const role = data.adminCode === ADMIN_SECRET ? UserRole.SUPER_ADMIN : UserRole.STUDENT;
 
     // SECURITY (REMEDIATION): Sanitize inputs against XSS payloads before DB insertion.
     // Preserves legitimate bilingual/Kannada text while stripping `<script>` tags.
-    const cleanFullName = DOMPurify.sanitize(data.fullName);
-    const cleanPlace = data.place ? DOMPurify.sanitize(data.place) : '';
+    const cleanFullName = DOMPurify.sanitize(data.fullName).trim();
+    const cleanPlace = data.place ? DOMPurify.sanitize(data.place).trim() : '';
+    const cleanPhone = normalizePhone(data.phone) || String(data.phone || '').trim();
 
     // Fetch cached UTM parameters for web-to-app attribution
     const utm = attributionService.getCachedUTM();
 
     const { data: authData, error: authError } = await supabase.auth.signUp({
-      phone: data.phone,
+      phone: cleanPhone,
       password: data.password,
       options: {
         data: {
           full_name: cleanFullName,
+          phone: cleanPhone,
           place: cleanPlace,
           role: role
         }
@@ -73,7 +191,7 @@ export async function registerUser(data: RegisterData): Promise<{ success: boole
       if (authError.message.includes("User already registered") || authError.status === 422) {
         console.log("Identity exists. Seamlessly falling back to login flow...");
         const { data: signinData, error: signinError } = await supabase.auth.signInWithPassword({
-          phone: data.phone,
+          phone: cleanPhone,
           password: data.password,
         });
 
@@ -81,33 +199,31 @@ export async function registerUser(data: RegisterData): Promise<{ success: boole
           return { success: false, error: "Account exists, but password was incorrect. Please switch to Sign In and try again or reset your password." };
         }
 
-        // Ensure profile exists for the gracefully logged-in user
+        // Preserve existing user identity, subscription, wallet, and usage history.
+        // Only update name/phone/place/attribution metadata — never overwrite billing or role.
         if (signinData.user) {
-          const { error: profileError } = await supabase.from('profiles').update({
-            full_name: cleanFullName,
-            place: cleanPlace,
-            utm_source: utm.utm_source,
-            utm_medium: utm.utm_medium,
-            utm_campaign: utm.utm_campaign,
-            attribution_method: 'cached_local_storage',
-            attributed_at: new Date().toISOString()
-          }).eq('id', signinData.user.id);
-
-          if (profileError && !profileError.message.includes('row-level')) {
-            await supabase.from('profiles').insert([{
-              id: signinData.user.id,
-              full_name: cleanFullName,
-              phone: data.phone,
+          const verifiedPhone = normalizePhone(signinData.user.phone) || cleanPhone;
+          const persistResult = await safePersistProfile(
+            signinData.user.id,
+            {
+              full_name: cleanFullName || signinData.user.user_metadata?.full_name || '',
+              phone: verifiedPhone,
               place: cleanPlace,
-              role: role,
               utm_source: utm.utm_source,
               utm_medium: utm.utm_medium,
               utm_campaign: utm.utm_campaign,
               attribution_method: 'cached_local_storage',
               attributed_at: new Date().toISOString()
-            }]);
-            await supabase.from('user_progress').upsert([{ user_id: signinData.user.id }], { onConflict: 'user_id' });
+            },
+            { isReregistration: true }
+          );
+
+          if (!persistResult.success) {
+            console.warn("Re-registration profile sync warning:", persistResult.warning);
           }
+
+          await supabase.from('user_progress').upsert([{ user_id: signinData.user.id }], { onConflict: 'user_id' });
+          cachedProfile = null;
         }
         return { success: true };
       }
@@ -117,43 +233,21 @@ export async function registerUser(data: RegisterData): Promise<{ success: boole
     }
 
     if (authData.user) {
-      // If a Postgres trigger handles creation, `.insert` will fail with RLS.
-      // We will first try to let the trigger do its job, then do an `.update()`.
-      const { data: updatedRows, error: profileError } = await supabase
-        .from('profiles')
-        .update({
-          full_name: cleanFullName,
-          phone: data.phone,
-          place: cleanPlace,
-          role: role,
-          utm_source: utm.utm_source,
-          utm_medium: utm.utm_medium,
-          utm_campaign: utm.utm_campaign,
-          attribution_method: 'cached_local_storage',
-          attributed_at: new Date().toISOString()
-        })
-        .eq('id', authData.user.id)
-        .select();
+      const verifiedPhone = normalizePhone(authData.user.phone) || cleanPhone;
+      const persistResult = await safePersistProfile(authData.user.id, {
+        full_name: cleanFullName || authData.user.user_metadata?.full_name || '',
+        phone: verifiedPhone,
+        place: cleanPlace,
+        role: role,
+        utm_source: utm.utm_source,
+        utm_medium: utm.utm_medium,
+        utm_campaign: utm.utm_campaign,
+        attribution_method: 'cached_local_storage',
+        attributed_at: new Date().toISOString()
+      });
 
-      if (profileError && profileError.message.includes('row-level security')) {
-        console.warn("Profile update failed due to RLS. A DB trigger likely created the profile automatically.");
-      } else if (!updatedRows || updatedRows.length === 0) {
-        // Try insert if update failed to affect any rows (meaning row doesn't exist)
-        const { error: insertError } = await supabase.from('profiles').insert([{
-          id: authData.user.id,
-          full_name: cleanFullName,
-          phone: data.phone,
-          place: cleanPlace,
-          role: role,
-          utm_source: utm.utm_source,
-          utm_medium: utm.utm_medium,
-          utm_campaign: utm.utm_campaign,
-          attribution_method: 'cached_local_storage',
-          attributed_at: new Date().toISOString()
-        }]);
-        if (insertError && !insertError.message.includes('row-level')) {
-          console.error("Profile generic insert failed:", insertError);
-        }
+      if (!persistResult.success) {
+        console.warn("New user profile sync warning:", persistResult.warning);
       }
 
       // Similarly for user_progress
@@ -164,6 +258,7 @@ export async function registerUser(data: RegisterData): Promise<{ success: boole
       if (progressError && !progressError.message.includes('row-level')) {
         console.warn("Progress object creation issue:", progressError);
       }
+      cachedProfile = null;
     }
 
     return { success: true };
@@ -350,6 +445,37 @@ export async function changePassword(newPassword: string): Promise<{ success: bo
 
 export async function getAllUsers(): Promise<any[]> {
   try {
+    // Prefer secure admin RPC that enriches profiles with auth.users fallback metadata
+    // when full_name or phone is missing in public.profiles.
+    const { data: rpcData, error: rpcError } = await supabase.rpc('get_admin_users_with_auth');
+
+    if (!rpcError && Array.isArray(rpcData)) {
+      return rpcData.map((u: any) => {
+        const resolvedName = (u.full_name || '').trim() || (u.auth_full_name || '').trim() || '';
+        const resolvedPhone = normalizePhone(u.phone) || normalizePhone(u.auth_phone) || (u.phone || u.auth_phone || '').trim();
+        return {
+          ...u,
+          full_name: resolvedName || null,
+          phone: resolvedPhone || null,
+          profile_missing_fields: {
+            name: !(u.full_name || '').trim(),
+            phone: !(u.phone || '').trim(),
+            recovered_from_auth:
+              (!(u.full_name || '').trim() && Boolean((u.auth_full_name || '').trim())) ||
+              (!(u.phone || '').trim() && Boolean((u.auth_phone || '').trim()))
+          },
+          role: mapRole(u.role),
+          snehi_access_enabled: u.snehi_access_enabled || false,
+          package_type: u.package_type === 'SANGAATHI' || u.package_type === 'SNEHI' ? 'SNEHI' : u.package_type
+        };
+      });
+    }
+
+    if (rpcError) {
+      console.warn("get_admin_users_with_auth RPC unavailable, falling back to profiles query:", rpcError.message);
+    }
+
+    // Fallback when the migration RPC has not yet been applied
     const { data, error } = await supabase
       .from('profiles')
       .select('id, full_name, phone, place, role, created_at, avatar_url, is_restricted, package_type, package_status, topup_amount, snehi_access_enabled')
@@ -359,14 +485,22 @@ export async function getAllUsers(): Promise<any[]> {
       console.error("🔍 Supabase getAllUsers ERROR:", error);
       throw error;
     }
-    console.log("🔍 Supabase getAllUsers RAW DATA:", data);
-    const mapped = (data || []).map(u => ({
-      ...u,
-      role: mapRole(u.role),
-      snehi_access_enabled: u.snehi_access_enabled || false,
-      package_type: u.package_type === 'SANGAATHI' || u.package_type === 'SNEHI' ? 'SNEHI' : u.package_type
-    }));
-    console.log("🔍 Supabase getAllUsers MAPPED DATA:", mapped);
+    const mapped = (data || []).map(u => {
+      const normalized = normalizePhone(u.phone);
+      return {
+        ...u,
+        full_name: (u.full_name || '').trim() || null,
+        phone: normalized || (u.phone || '').trim() || null,
+        profile_missing_fields: {
+          name: !(u.full_name || '').trim(),
+          phone: !(u.phone || '').trim(),
+          recovered_from_auth: false
+        },
+        role: mapRole(u.role),
+        snehi_access_enabled: u.snehi_access_enabled || false,
+        package_type: u.package_type === 'SANGAATHI' || u.package_type === 'SNEHI' ? 'SNEHI' : u.package_type
+      };
+    });
     return mapped;
   } catch (e: any) {
     console.error("getAllUsers error:", e);
@@ -382,12 +516,32 @@ export async function getArchivedUsers(): Promise<any[]> {
       .order('deleted_at', { ascending: false });
 
     if (error) {
+      // Fallback if full_name/phone columns don't exist yet on deleted_users_archive
+      if (error.message?.includes('does not exist')) {
+        const { data: legacyData, error: legacyError } = await supabase
+          .from('deleted_users_archive')
+          .select('id, original_created_at, deleted_at, package_type')
+          .order('deleted_at', { ascending: false });
+        if (legacyError) throw legacyError;
+        return (legacyData || []).map(u => ({
+          ...u,
+          full_name: null,
+          phone: null,
+          created_at: u.original_created_at,
+          status: 'DELETED',
+          role: UserRole.STUDENT,
+          package_status: 'DELETED',
+          package_type: u.package_type === 'SANGAATHI' || u.package_type === 'SNEHI' ? 'SNEHI' : u.package_type
+        }));
+      }
       console.error("🔍 Supabase getArchivedUsers ERROR:", error);
       throw error;
     }
 
     return (data || []).map(u => ({
       ...u,
+      full_name: (u.full_name || '').trim() || null,
+      phone: normalizePhone(u.phone) || (u.phone || '').trim() || null,
       created_at: u.original_created_at,
       status: 'DELETED',
       role: UserRole.STUDENT, // Archived users are always treated as students
@@ -435,7 +589,7 @@ export async function getUserSession(providedSession?: any, forceRefresh?: boole
     const profileQuery = Promise.resolve(
       supabase
         .from('profiles')
-        .select('full_name, place, role, is_restricted, avatar_url, preferred_model, voice_profile, voice_gender, system_prompt_focus, package_type, package_status, package_start_date, package_end_date, agent_credits, streak_count, last_streak_date, total_messages_sent, total_talk_time, prefers_translation, prefers_pronunciation, topup_amount, date_of_birth, employment_status, personal_address, pincode, snehi_access_enabled')
+        .select('full_name, phone, place, role, is_restricted, avatar_url, preferred_model, voice_profile, voice_gender, system_prompt_focus, package_type, package_status, package_start_date, package_end_date, agent_credits, streak_count, last_streak_date, total_messages_sent, total_talk_time, prefers_translation, prefers_pronunciation, topup_amount, date_of_birth, employment_status, personal_address, pincode, snehi_access_enabled')
         .eq('id', session.user.id)
         .maybeSingle()
     );
@@ -466,7 +620,7 @@ export async function getUserSession(providedSession?: any, forceRefresh?: boole
         id: session.user.id,
         name: profile.full_name || session.user.user_metadata?.full_name || 'User',
         place: profile.place || session.user.user_metadata?.place || '',
-        phone: session.user.phone,
+        phone: normalizePhone(session.user.phone) || normalizePhone(profile.phone) || session.user.phone || profile.phone || '',
         role: mapRole(profile.role || session.user.user_metadata?.role),
         isRestricted: profile.is_restricted || false,
         avatar_url: profile.avatar_url,
@@ -497,10 +651,12 @@ export async function getUserSession(providedSession?: any, forceRefresh?: boole
       if (!error && !profile) {
         console.warn("Profile not found in DB. Auto-healing by creating...");
         try {
+          const healPhone = normalizePhone(session.user.phone) || normalizePhone(session.user.user_metadata?.phone) || session.user.phone || null;
+          const healName = (session.user.user_metadata?.full_name || '').trim() || null;
           await supabase.from('profiles').upsert([{
             id: session.user.id,
-            full_name: session.user.user_metadata?.full_name || 'User',
-            phone: session.user.phone,
+            ...(healName ? { full_name: healName } : {}),
+            ...(healPhone ? { phone: healPhone } : {}),
             place: session.user.user_metadata?.place || '',
             role: session.user.user_metadata?.role || 'STUDENT'
           }]);

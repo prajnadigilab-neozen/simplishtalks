@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useLanguage } from '../components/LanguageContext';
-import { getAllUsers, toggleUserRestriction, deleteUser, mapRole, getArchivedUsers } from '../services/authService';
+import { getAllUsers, toggleUserRestriction, deleteUser, mapRole, getArchivedUsers, normalizePhone } from '../services/authService';
 import { getAdminAuditLogs, getAllUserUsage, getUserUsageLogs, getPlatformReports, getUserUsageByRange } from '../services/coachService';
 import { getGlobalStats } from '../services/courseService';
 import { UserRole, PackageType, CourseFeedback, FeedbackAuditLog } from '../types';
@@ -48,6 +48,7 @@ const AdminDashboard: React.FC = () => {
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [selectedUsageUser, setSelectedUsageUser] = useState<string | null>(null);
   const [usageLogs, setUsageLogs] = useState<any[]>([]);
+  const [historyUser, setHistoryUser] = useState<any | null>(null);
   const [customScenarios, setCustomScenarios] = useState<any[]>([]);
 
   // Course Feedback States
@@ -297,8 +298,8 @@ const AdminDashboard: React.FC = () => {
     if (feedbacks.length === 0) return;
     const headers = ['User Name', 'Phone', 'Overall Rating', 'Content Rating', 'Mentor Rating', 'Learning Rating', 'NPS', 'Consent', 'Status', 'Review Text', 'Success Story', 'Date'];
     const rows = feedbacks.map(f => [
-      `"${(f.profiles?.full_name || 'Anonymous').replace(/"/g, '""')}"`,
-      `"${f.profiles?.phone || 'Private'}"`,
+      `"${(f.profiles?.full_name || 'Name Unavailable').replace(/"/g, '""')}"`,
+      `"${f.profiles?.phone || 'Number Unavailable'}"`,
       f.overall_rating,
       f.content_rating,
       f.mentor_rating,
@@ -1000,7 +1001,22 @@ const AdminDashboard: React.FC = () => {
                       </td>
                     </tr>
                   ) : (
-                    filteredUsers.map((user, idx) => (
+                    filteredUsers.map((user, idx) => {
+                      const normalizedUserPhone = normalizePhone(user.phone);
+                      const matchingRegistrations = normalizedUserPhone
+                        ? users.filter(u => normalizePhone(u.phone) === normalizedUserPhone)
+                        : [];
+                      const isReRegistered =
+                        matchingRegistrations.length > 1 ||
+                        (typeof user.registration_count === 'number' && user.registration_count > 1);
+                      const hasMissingPhone = !normalizedUserPhone;
+                      const hasMissingName = !(user.full_name || '').trim();
+                      const displayName = user.full_name || (user.status === 'DELETED' ? 'Archived User' : 'Name Unavailable');
+                      const displayPhone = normalizedUserPhone || (user.phone || '').trim() || 'Number Unavailable';
+                      const lastRegDate = user.last_registered_at && user.last_registered_at !== user.created_at
+                        ? new Date(user.last_registered_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+                        : null;
+                      return (
                       <tr key={user.id || idx} className="hover:bg-blue-50/30 dark:hover:bg-blue-900/10 transition-colors group">
                         <td className="p-6">
                           <div className="flex items-center gap-4">
@@ -1008,21 +1024,44 @@ const AdminDashboard: React.FC = () => {
                               {(user.full_name || 'U').charAt(0).toUpperCase()}
                             </div>
                             <div className="flex flex-col">
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <span className="font-black text-slate-900 dark:text-slate-100 tracking-tight text-sm">
-                                  {user.full_name || (user.status === 'DELETED' ? 'Archived User' : 'Anonymous Member')}
+                                  {displayName}
                                 </span>
-                                {users.filter(u => u.phone === user.phone).length > 1 && (
-                                  <span className="text-[8px] bg-blue-100 dark:bg-blue-900/50 text-blue-600 dark:text-blue-300 px-1.5 py-0.5 rounded-md font-black uppercase tracking-wider">
+                                {isReRegistered && (
+                                  <span
+                                    className="text-[8px] bg-blue-100 dark:bg-blue-900/50 text-blue-600 dark:text-blue-300 px-1.5 py-0.5 rounded-md font-black uppercase tracking-wider"
+                                    title={`${matchingRegistrations.length || user.registration_count} registration record(s) for this verified number`}
+                                  >
                                     Re-Reg
                                   </span>
                                 )}
+                                {user.status !== 'DELETED' && (hasMissingPhone || hasMissingName) && (
+                                  <span
+                                    className="text-[8px] bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 px-1.5 py-0.5 rounded-md font-black uppercase tracking-wider"
+                                    title="Profile is missing verified name or phone number"
+                                  >
+                                    Missing Info
+                                  </span>
+                                )}
+                                {user.profile_missing_fields?.recovered_from_auth && (
+                                  <span
+                                    className="text-[8px] bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 rounded-md font-black uppercase tracking-wider"
+                                    title="Recovered from authentication provider record"
+                                  >
+                                    Auth Synced
+                                  </span>
+                                )}
                               </div>
-                              <span className="text-xs text-slate-400 font-mono">
-                                {user.phone || 'Private Number'}
+                              <span className={`text-xs font-mono ${hasMissingPhone ? 'text-amber-600 dark:text-amber-400 italic' : 'text-slate-400'}`}>
+                                {displayPhone}
                               </span>
-                              <span className="text-[9px] text-slate-300 font-bold uppercase mt-1 tracking-wider">
+                              <span className="text-[9px] text-slate-400 font-mono mt-0.5" title={user.id || ''}>
+                                ID: {user.id ? `${String(user.id).slice(0, 8)}...` : 'N/A'}
+                              </span>
+                              <span className="text-[9px] text-slate-300 font-bold uppercase mt-0.5 tracking-wider">
                                 Joined {user.created_at ? new Date(user.created_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Unknown'}
+                                {lastRegDate ? ` • Last Reg ${lastRegDate}` : ''}
                               </span>
                             </div>
                           </div>
@@ -1147,7 +1186,14 @@ const AdminDashboard: React.FC = () => {
                           <div className="flex items-center justify-end gap-1.5">
                             {/* Detailed Info Actions */}
                             <button 
-                                onClick={() => handleOpenNotificationModal(user.id, user.full_name || (user.status === 'DELETED' ? 'Archived User' : 'Anonymous Member'))} 
+                                onClick={() => setHistoryUser(user)} 
+                                className="w-9 h-9 flex items-center justify-center bg-indigo-50 text-indigo-600 rounded-xl hover:bg-indigo-600 hover:text-white transition-all shadow-sm"
+                                title="View Account & Registration History"
+                            >
+                                🕒
+                            </button>
+                            <button 
+                                onClick={() => handleOpenNotificationModal(user.id, displayName)} 
                                 className="w-9 h-9 flex items-center justify-center bg-sky-50 text-sky-600 rounded-xl hover:bg-sky-600 hover:text-white transition-all shadow-sm"
                                 title="Send Notification"
                             >
@@ -1219,7 +1265,8 @@ const AdminDashboard: React.FC = () => {
                           </div>
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -2265,8 +2312,8 @@ const AdminDashboard: React.FC = () => {
                     </tr>
                   ) : (
                     accessRequests.map((req) => {
-                      const name = req.profiles?.full_name || 'Anonymous Member';
-                      const phone = req.profiles?.phone || 'Private Number';
+                      const name = req.profiles?.full_name || 'Name Unavailable';
+                      const phone = normalizePhone(req.profiles?.phone) || req.profiles?.phone || 'Number Unavailable';
                       const status = req.status;
                       
                       return (
@@ -2926,6 +2973,122 @@ const AdminDashboard: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Account & Registration History Modal */}
+      {historyUser && (() => {
+        const targetPhone = normalizePhone(historyUser.phone);
+        const relatedRecords = targetPhone
+          ? users
+              .filter(u => normalizePhone(u.phone) === targetPhone)
+              .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
+          : [historyUser];
+        return (
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[120] flex items-center justify-center p-4 animate-in fade-in">
+            <div className="bg-white dark:bg-slate-900 border-2 border-slate-100 dark:border-slate-800 rounded-[2.5rem] w-full max-w-2xl p-8 shadow-2xl space-y-6 animate-in zoom-in-95 max-h-[85vh] overflow-y-auto">
+              <div className="flex justify-between items-start gap-4">
+                <div>
+                  <h4 className="text-xl font-black text-slate-900 dark:text-white uppercase tracking-tight">
+                    {t({ en: 'Account & Registration History', kn: 'ಖಾತೆ ಮತ್ತು ನೋಂದಣಿ ಇತಿಹಾಸ' })}
+                  </h4>
+                  <p className="text-xs font-bold text-slate-400 mt-1">
+                    {historyUser.full_name || 'Name Unavailable'} • {targetPhone || 'Number Unavailable'}
+                  </p>
+                </div>
+                <button
+                  onClick={() => setHistoryUser(null)}
+                  className="w-8 h-8 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 dark:bg-slate-800/60 p-4 rounded-2xl border border-slate-100 dark:border-slate-700 text-xs">
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block">User ID</span>
+                  <span className="font-mono font-bold text-slate-700 dark:text-slate-200 break-all">{historyUser.id || 'N/A'}</span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block">Registration Status</span>
+                  <span className="font-black text-slate-800 dark:text-slate-100 uppercase">
+                    {historyUser.status === 'DELETED' ? 'ARCHIVED' : (relatedRecords.length > 1 ? 'RE-REGISTERED' : 'ACTIVE')}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block">First Registered</span>
+                  <span className="font-bold text-slate-700 dark:text-slate-200">
+                    {historyUser.created_at ? new Date(historyUser.created_at).toLocaleString('en-IN') : 'Unknown'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block">Last Registered</span>
+                  <span className="font-bold text-slate-700 dark:text-slate-200">
+                    {historyUser.last_registered_at
+                      ? new Date(historyUser.last_registered_at).toLocaleString('en-IN')
+                      : (historyUser.created_at ? new Date(historyUser.created_at).toLocaleString('en-IN') : 'Unknown')}
+                  </span>
+                </div>
+              </div>
+
+              {!targetPhone && (
+                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 font-semibold">
+                  Mobile number is unavailable on this profile record. Duplicate matching across accounts is disabled for records without a verified phone number to avoid false RE-REG flags.
+                </div>
+              )}
+
+              <div className="space-y-3">
+                <h5 className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                  {t({ en: `Linked Registration Records (${relatedRecords.length})`, kn: `ಸಂಬಂಧಿತ ನೋಂದಣಿ ದಾಖಲೆಗಳು (${relatedRecords.length})` })}
+                </h5>
+                {relatedRecords.map((rec, i) => (
+                  <div
+                    key={rec.id || i}
+                    className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      rec.id === historyUser.id
+                        ? 'bg-blue-50/50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800'
+                        : 'bg-white dark:bg-slate-800 border-slate-100 dark:border-slate-700'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-black text-slate-900 dark:text-slate-100">
+                          {rec.full_name || (rec.status === 'DELETED' ? 'Archived User' : 'Name Unavailable')}
+                        </span>
+                        <span className={`text-[8px] px-1.5 py-0.5 rounded-md font-black uppercase tracking-wider ${
+                          rec.status === 'DELETED'
+                            ? 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300'
+                            : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                        }`}>
+                          {rec.status === 'DELETED' ? 'ARCHIVED' : 'ACTIVE'}
+                        </span>
+                        {rec.id === historyUser.id && (
+                          <span className="text-[8px] px-1.5 py-0.5 rounded-md font-black uppercase tracking-wider bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300">
+                            Selected
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        {normalizePhone(rec.phone) || rec.phone || 'Number Unavailable'} • ID: {rec.id}
+                      </p>
+                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                        Joined: {rec.created_at ? new Date(rec.created_at).toLocaleString('en-IN') : 'Unknown'}
+                        {rec.deleted_at ? ` • Archived: ${new Date(rec.deleted_at).toLocaleString('en-IN')}` : ''}
+                      </p>
+                    </div>
+                    <div className="text-left sm:text-right shrink-0">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-slate-500 block">
+                        {rec.package_type || 'NONE'}
+                      </span>
+                      <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                        Topup: ₹{rec.topup_amount || 0}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Audit views remain similar... */}
     </div>
